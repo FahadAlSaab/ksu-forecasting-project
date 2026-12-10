@@ -3,6 +3,7 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import requests
+import io
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -305,7 +306,7 @@ def render_page_footer(night_mode: bool):
                 Designed &amp; Developed by <strong style="color: {title_col};">Sulaiman AlSaqer</strong> &amp; <strong style="color: {title_col};">Fahad AlSaab</strong> &middot; Supervised by <strong style="color: {title_col};">Prof. Fuad AlAwwad</strong>
             </div>
             <div style="color: {muted_col}; font-size: 0.82rem; margin-top: 0.35rem; font-style: italic;">
-                Data Sources: SEC EDGAR (10-Q/10-K) &amp; Yahoo Finance &middot; For academic and educational purposes only; not financial advice.
+                Data Sources: SEC EDGAR (10-Q/10-K), Yahoo Finance &amp; Stooq &middot; For academic and educational purposes only; not financial advice.
             </div>
         </div>
         """,
@@ -378,7 +379,7 @@ max_dcf_yr1_cap = st.sidebar.slider("Max Yr-1 DCF Growth Cap (%):", min_value=15
 enable_peers = st.sidebar.checkbox(
     "Fetch Live Sector Peer Multiples",
     value=True,
-    help="Pulls live Forward P/E and EV/EBITDA from 5 sector rivals for Tab 2 relative valuation. Uncheck to load faster if Yahoo Finance temporarily blocks or slows down extra requests."
+    help="Pulls live Forward P/E and EV/EBITDA from 5 sector rivals for Tab 2 relative valuation. Uncheck to load faster if Yahoo Finance temporarily rate-limits cloud requests."
 )
 
 if not ticker_symbol:
@@ -387,7 +388,7 @@ if not ticker_symbol:
     st.stop()
 
 # ---------------------------------------------------------
-# 3. DATA UTILITIES (PROXIMITY MERGE & NON-BLOCKING FETCHERS)
+# 3. DATA UTILITIES (CLOUD-RESILIENT FETCHERS & SEC FALLBACKS)
 # ---------------------------------------------------------
 SECTOR_PEERS = {
     "Technology": ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "ADBE"],
@@ -503,16 +504,112 @@ def get_monotonic_quarter_labels(index_obj):
         return tuple(((start_q - 1 + i) % 4) + 1 for i in range(n_pts))
     return tuple((i % 4) + 1 for i in range(n_pts))
 
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_live_quote_fallback(symbol):
+    """
+    Cloud-resilient real market price fallback:
+    1) Yahoo Finance v8 Chart endpoint (rarely rate-limited compared to quoteSummary/info)
+    2) Stooq real-time/daily US equity CSV (completely independent of Yahoo Finance)
+    """
+    browser_headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*"
+    }
+
+    # Source A: Yahoo v8 Chart API (query1 and query2)
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            url = f"https://{host}/v8/finance/chart/{symbol}?interval=1d&range=5d"
+            r = requests.get(url, headers=browser_headers, timeout=6)
+            if r.status_code == 200:
+                payload = r.json()
+                res_list = payload.get("chart", {}).get("result", [])
+                if res_list:
+                    meta = res_list[0].get("meta", {})
+                    px = meta.get("regularMarketPrice") or meta.get("chartPreviousClose") or meta.get("previousClose")
+                    if px is not None and float(px) > 0:
+                        return float(px), "Yahoo Chart API", meta.get("longName") or meta.get("shortName")
+        except Exception:
+            continue
+
+    # Source B: Stooq live/EOD US quote CSV
+    try:
+        stooq_sym = symbol.lower().replace(".", "-")
+        url_stooq = f"https://stooq.com/q/l/?s={stooq_sym}.us&f=sd2t2ohlcv&h&e=csv"
+        r_st = requests.get(url_stooq, headers=browser_headers, timeout=6)
+        if r_st.status_code == 200 and r_st.text:
+            df_st = pd.read_csv(io.StringIO(r_st.text))
+            if not df_st.empty and "Close" in df_st.columns:
+                close_val = pd.to_numeric(df_st["Close"].iloc[0], errors="coerce")
+                if pd.notna(close_val) and float(close_val) > 0:
+                    return float(close_val), "Stooq Market Data", None
+    except Exception:
+        pass
+
+    return None, None, None
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_company_data(symbol):
+    """Fetches Yahoo Finance datasets with per-property isolation so a partial rate-limit never aborts everything."""
     tk = yf.Ticker(symbol)
-    info = tk.info or {}
-    q_inc = tk.quarterly_income_stmt
-    q_cf = tk.quarterly_cashflow
-    q_bs = tk.quarterly_balance_sheet
-    ins_tx = tk.insider_transactions
-    inst_holders = tk.institutional_holders
-    return info, q_inc, q_cf, q_bs, ins_tx, inst_holders
+    info = {}
+    q_inc = pd.DataFrame()
+    q_cf = pd.DataFrame()
+    q_bs = pd.DataFrame()
+    ins_tx = pd.DataFrame()
+    inst_holders = pd.DataFrame()
+    fast_price = None
+
+    try:
+        raw_info = tk.info
+        if isinstance(raw_info, dict):
+            info = raw_info
+    except Exception:
+        info = {}
+
+    try:
+        fi = tk.fast_info
+        if fi is not None:
+            fp = fi.get("lastPrice") or fi.get("regularMarketPrice") or fi.get("previousClose")
+            if fp is not None and float(fp) > 0:
+                fast_price = float(fp)
+    except Exception:
+        pass
+
+    if fast_price is None:
+        try:
+            hist = tk.history(period="5d")
+            if hist is not None and not hist.empty and "Close" in hist.columns:
+                closes = hist["Close"].dropna()
+                if not closes.empty and float(closes.iloc[-1]) > 0:
+                    fast_price = float(closes.iloc[-1])
+        except Exception:
+            pass
+
+    for attr_name, target in [
+        ("quarterly_income_stmt", "q_inc"),
+        ("quarterly_cashflow", "q_cf"),
+        ("quarterly_balance_sheet", "q_bs"),
+        ("insider_transactions", "ins_tx"),
+        ("institutional_holders", "inst_holders")
+    ]:
+        try:
+            df_val = getattr(tk, attr_name)
+            if df_val is not None and not df_val.empty:
+                if target == "q_inc":
+                    q_inc = df_val
+                elif target == "q_cf":
+                    q_cf = df_val
+                elif target == "q_bs":
+                    q_bs = df_val
+                elif target == "ins_tx":
+                    ins_tx = df_val
+                elif target == "inst_holders":
+                    inst_holders = df_val
+        except Exception:
+            pass
+
+    return info, q_inc, q_cf, q_bs, ins_tx, inst_holders, fast_price
 
 def _fetch_single_peer(p_sym):
     try:
@@ -544,7 +641,7 @@ def load_live_sector_peer_multiples(sector_name, exclude_symbol):
     peer_list = [p for p in peer_list if p.upper() not in excluded_set][:5]
 
     rows = []
-    ex = ThreadPoolExecutor(max_workers=5)
+    ex = ThreadPoolExecutor(max_workers=3)
     futures = {ex.submit(_fetch_single_peer, p): p for p in peer_list}
     try:
         for fut in as_completed(futures, timeout=8):
@@ -565,25 +662,55 @@ def load_live_sector_peer_multiples(sector_name, exclude_symbol):
     return df_peers, pe_stats, ev_stats
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_sec_us_gaap_facts(symbol):
-    headers = {"User-Agent": "UniversityForecastingProject/7.6 (academic_research@ksu.edu.sa)"}
+def load_sec_company_facts(symbol):
+    """Pulls official SEC EDGAR entity name, us-gaap facts, and dei facts (reliable on cloud servers)."""
+    headers = {"User-Agent": "KingSaudUniversityForecastingProject/8.0 (academic_research@ksu.edu.sa)"}
     try:
         r_map = requests.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=8)
         if r_map.status_code != 200:
-            return None
+            return None, None, None
         cik = None
         for _, item in r_map.json().items():
             if item.get("ticker", "").upper() == symbol.upper():
                 cik = str(item.get("cik_str")).zfill(10)
                 break
         if not cik:
-            return None
+            return None, None, None
         r_facts = requests.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", headers=headers, timeout=12)
         if r_facts.status_code != 200:
-            return None
-        return r_facts.json().get("facts", {}).get("us-gaap", {})
+            return None, None, None
+        data = r_facts.json()
+        facts = data.get("facts", {})
+        return data.get("entityName"), facts.get("us-gaap", {}), facts.get("dei", {})
     except Exception:
-        return None
+        return None, None, None
+
+def extract_sec_instant_series(facts_dict, concept_list, unit="USD"):
+    """Extracts point-in-time balance sheet or share count series directly from SEC EDGAR filings."""
+    if not facts_dict:
+        return pd.Series(dtype=float)
+    raw_rows = []
+    for priority_idx, concept in enumerate(concept_list):
+        if concept in facts_dict:
+            units = facts_dict[concept].get("units", {}).get(unit, [])
+            for row in units:
+                end = row.get("end")
+                form = row.get("form", "")
+                val = row.get("val")
+                if end and val is not None and form in ["10-Q", "10-K", "10-Q/A", "10-K/A"]:
+                    raw_rows.append({
+                        "priority": priority_idx,
+                        "end": pd.to_datetime(end),
+                        "val": float(val),
+                        "filed": row.get("filed", "")
+                    })
+    if not raw_rows:
+        return pd.Series(dtype=float)
+    df_all = pd.DataFrame(raw_rows).sort_values(["priority", "filed"], ascending=[True, False])
+    df_dedup = deduplicate_by_proximity(df_all, date_col="end", tol_days=35)
+    if df_dedup.empty:
+        return pd.Series(dtype=float)
+    return pd.Series(df_dedup["val"].values, index=df_dedup["end"]).sort_index()
 
 def extract_sec_concept_quarterly(us_gaap, concept_list):
     if not us_gaap:
@@ -697,6 +824,22 @@ def fetch_sec_edgar_quarterly(us_gaap, metric_name):
                 return pd.Series(matched_vals, index=pd.to_datetime(matched_dates)).sort_index()
     return None
 
+def get_sec_ttm(us_gaap, metric_name):
+    s = fetch_sec_edgar_quarterly(us_gaap, metric_name)
+    if s is not None and len(s) >= 4:
+        s_clean = audit_contiguous_quarters(s)
+        if len(s_clean) >= 4:
+            return float(s_clean.iloc[-4:].sum())
+    return None
+
+def get_sec_concept_ttm(us_gaap, concept_list):
+    s = extract_sec_concept_quarterly(us_gaap, concept_list)
+    if s is not None and len(s) >= 4:
+        s_clean = audit_contiguous_quarters(s)
+        if len(s_clean) >= 4:
+            return float(s_clean.iloc[-4:].sum())
+    return None
+
 def get_live_time_series(us_gaap, metric_name, q_inc, q_cf, max_q=16):
     source_df = q_cf if metric_name == "Operating Cash Flow" else q_inc
     yf_series = get_sorted_yf_series(source_df, metric_name)
@@ -711,7 +854,8 @@ def get_live_time_series(us_gaap, metric_name, q_inc, q_cf, max_q=16):
         raw_s = pd.Series(dedup_df["val"].values, index=dedup_df["end"])
         clean_s = audit_contiguous_quarters(raw_s).tail(max_q)
         date_span = f"{clean_s.index[0].strftime('%Y-%m')} to {clean_s.index[-1].strftime('%Y-%m')}"
-        return clean_s, f"Official SEC EDGAR 10-Q/10-K + Yahoo Finance ({len(clean_s)} Contiguous Quarters: {date_span})"
+        src_note = "Official SEC EDGAR 10-Q/10-K + Yahoo Finance" if len(yf_series) > 0 else "Official SEC EDGAR 10-Q/10-K Filings"
+        return clean_s, f"{src_note} ({len(clean_s)} Contiguous Quarters: {date_span})"
 
     if len(yf_series) > 0:
         clean_s = audit_contiguous_quarters(yf_series).tail(max_q)
@@ -1324,48 +1468,71 @@ def render_acf_pacf_section(ts_data, arima_diag, ptheme):
         st.caption(f"95% Confidence Band: +/-{conf_bound:.2f} (n = {n_d}). {diag_note}")
 
 # ---------------------------------------------------------
-# 5. LIVE US TICKER PIPELINE (SEC EDGAR + YFINANCE)
+# 5. LIVE US TICKER PIPELINE (SEC EDGAR + YFINANCE + STOOQ)
 # ---------------------------------------------------------
+yf_rate_limited = False
+price_source_label = "Yahoo Finance"
+
 with st.status(f"Loading real financial data & forecasting suite for {ticker_symbol}...", expanded=True) as status:
-    st.write("1/5 Fetching live quote, statements, insider Form 4 & 13F holders from Yahoo Finance...")
-    try:
-        info, q_inc, q_cf, q_bs, ins_tx, inst_holders = load_company_data(ticker_symbol)
-        company_name = info.get("longName") or ticker_symbol
-        company_sector = info.get("sector") or "General US Equities"
-        current_price = info.get("currentPrice") or info.get("regularMarketPrice")
-        market_cap = info.get("marketCap")
+    st.write("1/5 Pulling multi-year audited 10-Q/10-K filings from SEC EDGAR...")
+    sec_entity_name, us_gaap, dei_facts = load_sec_company_facts(ticker_symbol)
 
-        if current_price is None or float(current_price) <= 0:
-            status.update(label="Failed to retrieve live stock price.", state="error")
-            st.error(f"Live market price unavailable from Yahoo Finance for `{ticker_symbol}`.")
-            render_page_footer(night_mode)
-            st.stop()
+    st.write("2/5 Fetching live market quote, statements, insider Form 4 & 13F holders...")
+    info, q_inc, q_cf, q_bs, ins_tx, inst_holders, fast_price = load_company_data(ticker_symbol)
+    if not info:
+        yf_rate_limited = True
+        load_company_data.clear()  # Never cache an empty rate-limited Yahoo response
+
+    # Resilient 5-source real market price chain
+    current_price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
+    chart_long_name = None
+    if current_price is not None and float(current_price) > 0:
         current_price = float(current_price)
-
-        implied_sh = info.get("impliedSharesOutstanding")
-        if implied_sh and float(implied_sh) > 0:
-            shares_out = float(implied_sh)
-        elif market_cap and float(market_cap) > 0:
-            shares_out = float(market_cap) / current_price
-        elif info.get("sharesOutstanding") and float(info.get("sharesOutstanding")) > 0:
-            shares_out = float(info.get("sharesOutstanding"))
+        price_source_label = "Yahoo Finance"
+    elif fast_price is not None and float(fast_price) > 0:
+        current_price = float(fast_price)
+        price_source_label = "Yahoo Finance (Chart/Fast)"
+    else:
+        fb_price, fb_src, chart_long_name = fetch_live_quote_fallback(ticker_symbol)
+        if fb_price is not None and fb_price > 0:
+            current_price = float(fb_price)
+            price_source_label = fb_src
         else:
-            shares_out = None
-    except Exception as e:
-        status.update(label="Error loading Yahoo Finance data.", state="error")
-        st.error(f"Could not load data for `{ticker_symbol}`: {e}")
+            fetch_live_quote_fallback.clear()
+            current_price = None
+
+    if current_price is None:
+        status.update(label="Failed to retrieve live stock price.", state="error")
+        st.error(f"Live market price unavailable for `{ticker_symbol}`. Verify the ticker symbol or retry shortly.")
         render_page_footer(night_mode)
         st.stop()
 
-    st.write("2/5 Pulling multi-year audited 10-Q/10-K filings from SEC EDGAR...")
-    us_gaap = load_sec_us_gaap_facts(ticker_symbol)
+    company_name = info.get("longName") or chart_long_name or sec_entity_name or ticker_symbol
+    company_sector = info.get("sector") or "US Equities"
+    market_cap = info.get("marketCap")
 
-    if enable_peers:
+    # Diluted/common shares with SEC EDGAR fallback
+    implied_sh = info.get("impliedSharesOutstanding")
+    if implied_sh and float(implied_sh) > 0:
+        shares_out = float(implied_sh)
+    elif market_cap and float(market_cap) > 0:
+        shares_out = float(market_cap) / current_price
+    elif info.get("sharesOutstanding") and float(info.get("sharesOutstanding")) > 0:
+        shares_out = float(info.get("sharesOutstanding"))
+    else:
+        s_sh = extract_sec_instant_series(dei_facts, ["EntityCommonStockSharesOutstanding"], unit="shares")
+        if s_sh.empty:
+            s_sh = extract_sec_instant_series(us_gaap, ["CommonStockSharesOutstanding"], unit="shares")
+        shares_out = float(s_sh.iloc[-1]) if (not s_sh.empty and float(s_sh.iloc[-1]) > 0) else None
+
+    if enable_peers and not yf_rate_limited:
         st.write(f"3/5 Fetching live {company_sector} peer multiples (8-second cap)...")
         df_peers, (peer_pe_p25, peer_pe_p50, peer_pe_p75), (peer_ev_p25, peer_ev_p50, peer_ev_p75) = load_live_sector_peer_multiples(
             company_sector, ticker_symbol
         )
     else:
+        if enable_peers and yf_rate_limited:
+            st.write("3/5 Skipping Yahoo peer multiples burst while cloud IP is rate-limited...")
         df_peers = pd.DataFrame()
         peer_pe_p25 = peer_pe_p50 = peer_pe_p75 = None
         peer_ev_p25 = peer_ev_p50 = peer_ev_p75 = None
@@ -1424,16 +1591,52 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
 
     st.write("5/5 Computing 10-Year Faded DCF, Peer Multiples & Vectorized 20,000-Run Monte Carlo...")
 
+    # Fundamental inputs with audited SEC EDGAR fallback
     fcf_ttm = get_ttm_from_yf(q_cf, "Free Cash Flow") or info.get("freeCashflow")
-    ebitda_ttm = get_ttm_from_yf(q_inc, "EBITDA") or info.get("ebitda")
-    ebit_ttm = get_ttm_from_yf(q_inc, "EBIT")
+    if fcf_ttm is None:
+        ocf_sec_ttm = get_sec_ttm(us_gaap, "Operating Cash Flow")
+        capex_sec_ttm = get_sec_concept_ttm(us_gaap, [
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "PaymentsToAcquireProductiveAssets"
+        ])
+        if ocf_sec_ttm is not None and capex_sec_ttm is not None:
+            fcf_ttm = float(ocf_sec_ttm) - abs(float(capex_sec_ttm))
+
+    ebitda_ttm = get_ttm_from_yf(q_inc, "EBITDA") or info.get("ebitda") or get_sec_ttm(us_gaap, "EBITDA")
+    ebit_ttm = get_ttm_from_yf(q_inc, "EBIT") or get_sec_ttm(us_gaap, "Operating Income")
     if ebit_ttm is None and ebitda_ttm is not None:
         da_ttm = get_ttm_from_yf(q_inc, "Depreciation") or 0.0
         ebit_ttm = float(ebitda_ttm) - float(da_ttm)
 
     trailing_eps = info.get("trailingEps")
-    total_debt = float(info.get("totalDebt") or 0.0)
-    total_cash = float(info.get("totalCash") or 0.0)
+    if trailing_eps is None and shares_out:
+        ni_ttm_eps = get_ttm_from_yf(q_inc, "Net Income") or get_sec_ttm(us_gaap, "Net Income")
+        if ni_ttm_eps is not None:
+            trailing_eps = float(ni_ttm_eps) / float(shares_out)
+
+    if info.get("totalDebt") is not None or info.get("totalCash") is not None:
+        total_debt = float(info.get("totalDebt") or 0.0)
+        total_cash = float(info.get("totalCash") or 0.0)
+    else:
+        s_cash = extract_sec_instant_series(us_gaap, [
+            "CashCashEquivalentsAndShortTermInvestments",
+            "CashAndCashEquivalentsAtCarryingValue"
+        ])
+        s_lt_debt = extract_sec_instant_series(us_gaap, [
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+            "LongTermDebtAndCapitalLeaseObligations"
+        ])
+        s_st_debt = extract_sec_instant_series(us_gaap, [
+            "LongTermDebtCurrent",
+            "ShortTermBorrowings",
+            "DebtCurrent"
+        ])
+        total_cash = float(s_cash.iloc[-1]) if not s_cash.empty else 0.0
+        lt_d = float(s_lt_debt.iloc[-1]) if not s_lt_debt.empty else 0.0
+        st_d = float(s_st_debt.iloc[-1]) if not s_st_debt.empty else 0.0
+        total_debt = lt_d + st_d
+
     net_debt = total_debt - total_cash
     analyst_target = info.get("targetMeanPrice")
 
@@ -1519,12 +1722,15 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
         sim_fvs = np.maximum((pv_cfs_vec + pv_tv_vec - net_debt) / float(shares_out), 0.0)
         mc_p10, mc_p50, mc_p90 = np.percentile(sim_fvs, [10, 50, 90])
 
-    # True EBIT-Based EPV
+    # True EBIT-Based EPV (with SEC EDGAR tax fallback)
     epv_per_share = None
     eff_tax_rate = 0.21
     if not is_financial and ebit_ttm is not None and ebit_ttm > 0 and shares_out:
-        pretax_ttm = get_ttm_from_yf(q_inc, "Pretax Income")
-        tax_prov_ttm = get_ttm_from_yf(q_inc, "Tax Provision")
+        pretax_ttm = get_ttm_from_yf(q_inc, "Pretax Income") or get_sec_concept_ttm(us_gaap, [
+            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"
+        ])
+        tax_prov_ttm = get_ttm_from_yf(q_inc, "Tax Provision") or get_sec_concept_ttm(us_gaap, ["IncomeTaxExpenseBenefit"])
         if pretax_ttm is not None and pretax_ttm > 0 and tax_prov_ttm is not None:
             calc_rate = tax_prov_ttm / pretax_ttm
             if 0.0 <= calc_rate <= 0.45:
@@ -1566,7 +1772,19 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
 # ---------------------------------------------------------
 shares_str = f"{shares_out/1e6:,.1f}M" if shares_out else "N/A"
 st.subheader(f"{company_name} (`{ticker_symbol}`) — {company_sector}")
-st.caption(f"**Primary Series Data Source:** {data_source_label} | **Diluted Shares Used:** {shares_str} | **Champion Metric:** {active_sort}")
+st.caption(
+    f"**Primary Series Data Source:** {data_source_label} | "
+    f"**Live Price Source:** {price_source_label} | "
+    f"**Shares Used:** {shares_str} | "
+    f"**Champion Metric:** {active_sort}"
+)
+
+if yf_rate_limited:
+    st.info(
+        f"Yahoo Finance temporarily rate-limited this cloud server IP. Live price ({S}{current_price:.2f}) was retrieved from "
+        f"{price_source_label}, and all quarterly statements, DCF, EPV, and DuPont ROE metrics are running directly on official audited SEC EDGAR filings. "
+        "Yahoo-only fields (Peer Multiples, Wall St. target, Form 4/13F, and Short Interest) will resume automatically when Yahoo clears the IP cooldown."
+    )
 
 hero1, hero2, hero3, hero4 = st.columns(4)
 with hero1:
@@ -1861,7 +2079,7 @@ with tab3:
                 cols_to_show = [c for c in ["Insider", "Position", "Start Date", "Shares", "Value", "Transaction", "Text"] if c in df_ins.columns]
                 st.dataframe(df_ins[cols_to_show].head(8), use_container_width=True, hide_index=True)
             else:
-                st.info("No recent Form 4 insider transactions reported by yfinance for this ticker.")
+                st.info("No recent Form 4 insider transactions available from Yahoo Finance for this ticker.")
 
     with sm_col2:
         with st.container(border=True):
@@ -1879,7 +2097,7 @@ with tab3:
                     st.markdown(f"**Latest 13F Quarterly Flow (Top {len(df_inst)}):** `{buyers_cnt} Buying | {sellers_cnt} Selling`")
                 st.dataframe(df_inst, use_container_width=True, hide_index=True)
             else:
-                st.info("Institutional 13F holder table unavailable for this ticker.")
+                st.info("Institutional 13F holder table unavailable from Yahoo Finance right now.")
 
 with tab4:
     h_col1, h_col2, h_col3 = st.columns(3)
@@ -1887,10 +2105,26 @@ with tab4:
     with h_col1:
         with st.container(border=True):
             st.subheader("DuPont ROE Decomposition (3-Step)")
-            ni_ttm_dp = get_ttm_from_yf(q_inc, "Net Income")
-            rev_ttm_dp = get_ttm_from_yf(q_inc, "Total Revenue")
+            ni_ttm_dp = get_ttm_from_yf(q_inc, "Net Income") or get_sec_ttm(us_gaap, "Net Income")
+            rev_ttm_dp = get_ttm_from_yf(q_inc, "Total Revenue") or get_sec_ttm(us_gaap, "Total Revenue")
             assets_avg = get_avg_bs_from_yf(q_bs, "Total Assets")
+            if assets_avg is None:
+                s_ast = extract_sec_instant_series(us_gaap, ["Assets"])
+                if len(s_ast) >= 4:
+                    assets_avg = float(s_ast.iloc[-4:].mean())
+                elif len(s_ast) > 0:
+                    assets_avg = float(s_ast.mean())
+
             equity_avg = get_avg_bs_from_yf(q_bs, "Stockholders Equity")
+            if equity_avg is None:
+                s_eq = extract_sec_instant_series(us_gaap, [
+                    "StockholdersEquity",
+                    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+                ])
+                if len(s_eq) >= 4:
+                    equity_avg = float(s_eq.iloc[-4:].mean())
+                elif len(s_eq) > 0:
+                    equity_avg = float(s_eq.mean())
 
             if (
                 ni_ttm_dp is not None and rev_ttm_dp is not None and rev_ttm_dp > 0
@@ -1927,13 +2161,13 @@ with tab4:
                 roe_txt = f"{roe_raw * 100:.1f}%" if roe_raw is not None else "N/A"
                 pm_txt = f"Net Profit Margin: {pm_raw * 100:.1f}%" if pm_raw is not None else "Full balance sheet unavailable"
                 render_static_metric("Return on Equity (ROE)", roe_txt, pm_txt)
-                st.caption("Fallback to Yahoo Finance headline ROE (quarterly balance sheet incomplete).")
+                st.caption("Fallback to headline ROE (quarterly balance sheet incomplete).")
 
     with h_col2:
         with st.container(border=True):
             st.subheader("Earnings Quality & Cash Backing")
-            ocf_val = get_ttm_from_yf(q_cf, "Operating Cash Flow") or info.get("operatingCashflow")
-            ni_val = get_ttm_from_yf(q_inc, "Net Income") or info.get("netIncomeToCommon")
+            ocf_val = get_ttm_from_yf(q_cf, "Operating Cash Flow") or info.get("operatingCashflow") or get_sec_ttm(us_gaap, "Operating Cash Flow")
+            ni_val = get_ttm_from_yf(q_inc, "Net Income") or info.get("netIncomeToCommon") or get_sec_ttm(us_gaap, "Net Income")
             if ocf_val is not None and ni_val is not None:
                 if ni_val > 0:
                     cash_conv = float(ocf_val) / float(ni_val)
@@ -1948,7 +2182,7 @@ with tab4:
                 )
                 st.caption("Ratios >= 1.0x confirm accounting profits are backed by realized operating cash.")
             else:
-                st.warning("Operating Cash Flow or Net Income not reported in Yahoo Finance.")
+                st.warning("Operating Cash Flow or Net Income not available from SEC EDGAR or Yahoo Finance.")
 
     with h_col3:
         with st.container(border=True):
