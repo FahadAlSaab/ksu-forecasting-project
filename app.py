@@ -1,9 +1,10 @@
+import os
+import io
 import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
 import requests
-import io
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,6 +26,16 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+def get_finnhub_api_key() -> str:
+    """Safely reads FINNHUB_API_KEY from Streamlit Cloud Secrets or environment variables."""
+    try:
+        key = st.secrets.get("FINNHUB_API_KEY", "")
+        if key:
+            return str(key).strip()
+    except Exception:
+        pass
+    return os.environ.get("FINNHUB_API_KEY", "").strip()
 
 def apply_theme_css(night_mode: bool):
     """Enforces crisp Night Mode and Light Mode styling, including visible toggles and prominent diagnostic cards."""
@@ -306,7 +317,7 @@ def render_page_footer(night_mode: bool):
                 Designed &amp; Developed by <strong style="color: {title_col};">Sulaiman AlSaqer</strong> &amp; <strong style="color: {title_col};">Fahad AlSaab</strong> &middot; Supervised by <strong style="color: {title_col};">Prof. Fuad AlAwwad</strong>
             </div>
             <div style="color: {muted_col}; font-size: 0.82rem; margin-top: 0.35rem; font-style: italic;">
-                Data Sources: SEC EDGAR (10-Q/10-K), Yahoo Finance &amp; Stooq &middot; For academic and educational purposes only; not financial advice.
+                Data Sources: SEC EDGAR (10-Q/10-K), Yahoo Finance &amp; Finnhub &middot; For academic and educational purposes only; not financial advice.
             </div>
         </div>
         """,
@@ -379,7 +390,7 @@ max_dcf_yr1_cap = st.sidebar.slider("Max Yr-1 DCF Growth Cap (%):", min_value=15
 enable_peers = st.sidebar.checkbox(
     "Fetch Live Sector Peer Multiples",
     value=True,
-    help="Pulls live Forward P/E and EV/EBITDA from 5 sector rivals for Tab 2 relative valuation. Uncheck to load faster if Yahoo Finance temporarily rate-limits cloud requests."
+    help="Pulls live P/E and EV/EBITDA from 5 sector rivals for Tab 2 relative valuation."
 )
 
 if not ticker_symbol:
@@ -388,7 +399,7 @@ if not ticker_symbol:
     st.stop()
 
 # ---------------------------------------------------------
-# 3. DATA UTILITIES (CLOUD-RESILIENT FETCHERS & SEC FALLBACKS)
+# 3. DATA UTILITIES (CLOUD-RESILIENT SEC + FINNHUB + YAHOO)
 # ---------------------------------------------------------
 SECTOR_PEERS = {
     "Technology": ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "ADBE"],
@@ -429,6 +440,37 @@ YF_ROW_PRIORITIES = {
     "Total Assets": ["Total Assets"],
     "Stockholders Equity": ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"]
 }
+
+def map_sic_to_sector(sic_code):
+    """Maps official SEC EDGAR 4-digit SIC codes to standard sector peer groups."""
+    try:
+        sic = int(str(sic_code).strip())
+    except Exception:
+        return "Technology"
+
+    if sic == 6798 or (6500 <= sic <= 6553):
+        return "Real Estate"
+    if 6000 <= sic <= 6799:
+        return "Financial Services"
+    if (2833 <= sic <= 2836) or (3841 <= sic <= 3851) or (8000 <= sic <= 8099):
+        return "Healthcare"
+    if (1300 <= sic <= 1389) or sic == 2911 or (4610 <= sic <= 4619):
+        return "Energy"
+    if 4911 <= sic <= 4941:
+        return "Utilities"
+    if (4812 <= sic <= 4899) or (7812 <= sic <= 7999):
+        return "Communication Services"
+    if (3570 <= sic <= 3579) or (3661 <= sic <= 3679) or (3812 <= sic <= 3829) or (7370 <= sic <= 7379):
+        return "Technology"
+    if (2000 <= sic <= 2199) or (2840 <= sic <= 2844) or (5400 <= sic <= 5499) or sic == 5912:
+        return "Consumer Defensive"
+    if (2300 <= sic <= 2599) or (3711 <= sic <= 3716) or (5300 <= sic <= 5999) or (7011 <= sic <= 7299):
+        return "Consumer Cyclical"
+    if (1000 <= sic <= 1499) or (2600 <= sic <= 2899) or (3300 <= sic <= 3399):
+        return "Basic Materials"
+    if (1500 <= sic <= 1799) or (3400 <= sic <= 4799):
+        return "Industrials"
+    return "Technology"
 
 def deduplicate_by_proximity(df, date_col="end", tol_days=35):
     if df is None or df.empty:
@@ -504,19 +546,114 @@ def get_monotonic_quarter_labels(index_obj):
         return tuple(((start_q - 1 + i) % 4) + 1 for i in range(n_pts))
     return tuple((i % 4) + 1 for i in range(n_pts))
 
+# ---------------------------------------------------------
+# 3B. FINNHUB & MULTI-SOURCE LIVE QUOTE / PROFILE FETCHERS
+# ---------------------------------------------------------
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_live_quote_fallback(symbol):
+def fetch_finnhub_quote(symbol, fh_key):
+    if not fh_key:
+        return None
+    try:
+        r = requests.get(
+            f"https://finnhub.io/api/v1/quote?symbol={symbol.upper()}&token={fh_key}",
+            timeout=6
+        )
+        if r.status_code == 200:
+            data = r.json()
+            px = data.get("c") or data.get("pc")
+            if px is not None and float(px) > 0:
+                return float(px)
+    except Exception:
+        pass
+    return None
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_finnhub_profile(symbol, fh_key):
+    if not fh_key:
+        return {}
+    try:
+        r = requests.get(
+            f"https://finnhub.io/api/v1/stock/profile2?symbol={symbol.upper()}&token={fh_key}",
+            timeout=6
+        )
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict) and data.get("ticker"):
+                return data
+    except Exception:
+        pass
+    return {}
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_finnhub_metrics(symbol, fh_key):
+    if not fh_key:
+        return {}
+    try:
+        r = requests.get(
+            f"https://finnhub.io/api/v1/stock/metric?symbol={symbol.upper()}&metric=all&token={fh_key}",
+            timeout=6
+        )
+        if r.status_code == 200:
+            return r.json().get("metric", {}) or {}
+    except Exception:
+        pass
+    return {}
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_finnhub_insiders(symbol, fh_key):
+    """Fetches Form 4 insider transactions from Finnhub when Yahoo Finance is rate-limited on cloud IPs."""
+    if not fh_key:
+        return pd.DataFrame()
+    try:
+        r = requests.get(
+            f"https://finnhub.io/api/v1/stock/insider-transactions?symbol={symbol.upper()}&token={fh_key}",
+            timeout=8
+        )
+        if r.status_code != 200:
+            return pd.DataFrame()
+        items = r.json().get("data", [])
+        if not items:
+            return pd.DataFrame()
+        rows = []
+        for tx in items[:25]:
+            code = str(tx.get("transactionCode", "")).upper()
+            chg = tx.get("change")
+            if code == "P":
+                tx_label = "Purchase (Open Market)"
+            elif code == "S":
+                tx_label = "Sale (Open Market)"
+            else:
+                tx_label = f"Other ({code})" if code else "Non-Open-Market"
+            px = tx.get("transactionPrice")
+            val = abs(float(chg)) * float(px) if (chg is not None and px is not None and float(px) > 0) else np.nan
+            rows.append({
+                "Insider": tx.get("name", "N/A"),
+                "Start Date": tx.get("transactionDate") or tx.get("filingDate", ""),
+                "Shares": abs(int(chg)) if chg is not None else np.nan,
+                "Value": round(val, 0) if not np.isnan(val) else np.nan,
+                "Transaction": tx_label
+            })
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_live_quote_fallback(symbol, fh_key=""):
     """
-    Cloud-resilient real market price fallback:
-    1) Yahoo Finance v8 Chart endpoint (rarely rate-limited compared to quoteSummary/info)
-    2) Stooq real-time/daily US equity CSV (completely independent of Yahoo Finance)
+    Cloud-resilient real market price fallback chain:
+    1) Finnhub Official REST API (if FINNHUB_API_KEY configured)
+    2) Yahoo Finance v8 Chart endpoint (query1 / query2)
+    3) Stooq real-time/daily US equity CSV
     """
+    fh_px = fetch_finnhub_quote(symbol, fh_key)
+    if fh_px is not None and fh_px > 0:
+        return fh_px, "Finnhub API", None
+
     browser_headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "application/json,text/plain,*/*"
     }
 
-    # Source A: Yahoo v8 Chart API (query1 and query2)
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
             url = f"https://{host}/v8/finance/chart/{symbol}?interval=1d&range=5d"
@@ -532,7 +669,6 @@ def fetch_live_quote_fallback(symbol):
         except Exception:
             continue
 
-    # Source B: Stooq live/EOD US quote CSV
     try:
         stooq_sym = symbol.lower().replace(".", "-")
         url_stooq = f"https://stooq.com/q/l/?s={stooq_sym}.us&f=sd2t2ohlcv&h&e=csv"
@@ -611,79 +747,38 @@ def load_company_data(symbol):
 
     return info, q_inc, q_cf, q_bs, ins_tx, inst_holders, fast_price
 
-def _fetch_single_peer(p_sym):
-    try:
-        p_info = yf.Ticker(p_sym).info or {}
-        f_pe = p_info.get("forwardPE")
-        ev_eb = p_info.get("enterpriseToEbitda")
-        f_pe_clean = float(f_pe) if (f_pe is not None and 3.0 <= float(f_pe) <= 90.0) else np.nan
-        ev_eb_clean = float(ev_eb) if (ev_eb is not None and 2.0 <= float(ev_eb) <= 60.0) else np.nan
-        if not np.isnan(f_pe_clean) or not np.isnan(ev_eb_clean):
-            return {
-                "Peer Ticker": p_sym,
-                "Company": p_info.get("shortName", p_sym),
-                "Forward P/E": round(f_pe_clean, 2) if not np.isnan(f_pe_clean) else np.nan,
-                "EV/EBITDA": round(ev_eb_clean, 2) if not np.isnan(ev_eb_clean) else np.nan
-            }
-    except Exception:
-        return None
-    return None
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def load_live_sector_peer_multiples(sector_name, exclude_symbol):
-    ex_upper = exclude_symbol.upper()
-    excluded_set = {ex_upper}
-    for group in DUAL_CLASS_SIBLINGS:
-        if ex_upper in group:
-            excluded_set.update(group)
-
-    peer_list = SECTOR_PEERS.get(sector_name, ["AAPL", "MSFT", "JPM", "UNH", "XOM", "PG"])
-    peer_list = [p for p in peer_list if p.upper() not in excluded_set][:5]
-
-    rows = []
-    ex = ThreadPoolExecutor(max_workers=3)
-    futures = {ex.submit(_fetch_single_peer, p): p for p in peer_list}
-    try:
-        for fut in as_completed(futures, timeout=8):
-            res = fut.result()
-            if res:
-                rows.append(res)
-    except Exception:
-        pass
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)
-
-    df_peers = pd.DataFrame(rows)
-    pe_vals = df_peers["Forward P/E"].dropna().values if not df_peers.empty else np.array([])
-    ev_vals = df_peers["EV/EBITDA"].dropna().values if not df_peers.empty else np.array([])
-
-    pe_stats = tuple(np.percentile(pe_vals, [25, 50, 75])) if len(pe_vals) >= 3 else (None, None, None)
-    ev_stats = tuple(np.percentile(ev_vals, [25, 50, 75])) if len(ev_vals) >= 3 else (None, None, None)
-    return df_peers, pe_stats, ev_stats
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_sec_company_facts(symbol):
-    """Pulls official SEC EDGAR entity name, us-gaap facts, and dei facts (reliable on cloud servers)."""
-    headers = {"User-Agent": "KingSaudUniversityForecastingProject/8.0 (academic_research@ksu.edu.sa)"}
+    """Pulls official SEC EDGAR entity name, SIC sector, us-gaap facts, and dei facts."""
+    headers = {"User-Agent": "KingSaudUniversityForecastingProject/8.1 (academic_research@ksu.edu.sa)"}
     try:
         r_map = requests.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=8)
         if r_map.status_code != 200:
-            return None, None, None
+            return None, "Technology", None, None
         cik = None
         for _, item in r_map.json().items():
             if item.get("ticker", "").upper() == symbol.upper():
                 cik = str(item.get("cik_str")).zfill(10)
                 break
         if not cik:
-            return None, None, None
+            return None, "Technology", None, None
+
+        sec_sector = "Technology"
+        try:
+            r_sub = requests.get(f"https://data.sec.gov/submissions/CIK{cik}.json", headers=headers, timeout=8)
+            if r_sub.status_code == 200:
+                sec_sector = map_sic_to_sector(r_sub.json().get("sic"))
+        except Exception:
+            pass
+
         r_facts = requests.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json", headers=headers, timeout=12)
         if r_facts.status_code != 200:
-            return None, None, None
+            return None, sec_sector, None, None
         data = r_facts.json()
         facts = data.get("facts", {})
-        return data.get("entityName"), facts.get("us-gaap", {}), facts.get("dei", {})
+        return data.get("entityName"), sec_sector, facts.get("us-gaap", {}), facts.get("dei", {})
     except Exception:
-        return None, None, None
+        return None, "Technology", None, None
 
 def extract_sec_instant_series(facts_dict, concept_list, unit="USD"):
     """Extracts point-in-time balance sheet or share count series directly from SEC EDGAR filings."""
@@ -839,6 +934,145 @@ def get_sec_concept_ttm(us_gaap, concept_list):
         if len(s_clean) >= 4:
             return float(s_clean.iloc[-4:].sum())
     return None
+
+def _fetch_single_peer_yahoo(p_sym):
+    try:
+        p_info = yf.Ticker(p_sym).info or {}
+        f_pe = p_info.get("forwardPE")
+        ev_eb = p_info.get("enterpriseToEbitda")
+        f_pe_clean = float(f_pe) if (f_pe is not None and 3.0 <= float(f_pe) <= 90.0) else np.nan
+        ev_eb_clean = float(ev_eb) if (ev_eb is not None and 2.0 <= float(ev_eb) <= 60.0) else np.nan
+        if not np.isnan(f_pe_clean) or not np.isnan(ev_eb_clean):
+            return {
+                "Peer Ticker": p_sym,
+                "Company": p_info.get("shortName", p_sym),
+                "Forward P/E": round(f_pe_clean, 2) if not np.isnan(f_pe_clean) else np.nan,
+                "EV/EBITDA": round(ev_eb_clean, 2) if not np.isnan(ev_eb_clean) else np.nan
+            }
+    except Exception:
+        return None
+    return None
+
+def _fetch_single_peer_sec_live(p_sym, fh_key=""):
+    """Computes real peer TTM P/E and EV/EBITDA from audited SEC filings + Finnhub/Chart/Stooq live prices."""
+    try:
+        px, _, _ = fetch_live_quote_fallback(p_sym, fh_key)
+        if px is None or px <= 0:
+            return None
+
+        p_name, _, p_gaap, p_dei = load_sec_company_facts(p_sym)
+        if not p_gaap:
+            return None
+
+        fh_prof = fetch_finnhub_profile(p_sym, fh_key)
+        sh_fh = fh_prof.get("shareOutstanding")
+        if sh_fh and float(sh_fh) > 0:
+            p_shares = float(sh_fh) * 1e6
+        else:
+            s_sh = extract_sec_instant_series(p_dei, ["EntityCommonStockSharesOutstanding"], unit="shares")
+            if s_sh.empty:
+                s_sh = extract_sec_instant_series(p_gaap, ["CommonStockSharesOutstanding"], unit="shares")
+            p_shares = float(s_sh.iloc[-1]) if (not s_sh.empty and float(s_sh.iloc[-1]) > 0) else None
+
+        if not p_shares:
+            return None
+
+        ni_ttm = get_sec_ttm(p_gaap, "Net Income")
+        eb_ttm = get_sec_ttm(p_gaap, "EBITDA") or get_sec_ttm(p_gaap, "Operating Income")
+
+        s_cash = extract_sec_instant_series(p_gaap, [
+            "CashCashEquivalentsAndShortTermInvestments",
+            "CashAndCashEquivalentsAtCarryingValue"
+        ])
+        s_lt = extract_sec_instant_series(p_gaap, [
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+            "LongTermDebtAndCapitalLeaseObligations"
+        ])
+        s_st = extract_sec_instant_series(p_gaap, [
+            "LongTermDebtCurrent",
+            "ShortTermBorrowings",
+            "DebtCurrent"
+        ])
+        p_cash = float(s_cash.iloc[-1]) if not s_cash.empty else 0.0
+        p_debt = (float(s_lt.iloc[-1]) if not s_lt.empty else 0.0) + (float(s_st.iloc[-1]) if not s_st.empty else 0.0)
+        p_net_debt = p_debt - p_cash
+
+        pe_clean = np.nan
+        if ni_ttm is not None and ni_ttm > 0:
+            eps_ttm = float(ni_ttm) / p_shares
+            if eps_ttm > 0:
+                pe_raw = px / eps_ttm
+                if 3.0 <= pe_raw <= 90.0:
+                    pe_clean = round(pe_raw, 2)
+
+        ev_clean = np.nan
+        if eb_ttm is not None and eb_ttm > 0:
+            ev_raw = (px * p_shares + p_net_debt) / float(eb_ttm)
+            if 2.0 <= ev_raw <= 60.0:
+                ev_clean = round(ev_raw, 2)
+
+        if not np.isnan(pe_clean) or not np.isnan(ev_clean):
+            return {
+                "Peer Ticker": p_sym,
+                "Company": fh_prof.get("name") or p_name or p_sym,
+                "P/E": pe_clean,
+                "EV/EBITDA": ev_clean
+            }
+    except Exception:
+        return None
+    return None
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_live_sector_peer_multiples(sector_name, exclude_symbol, yf_rate_limited=False, fh_key=""):
+    ex_upper = exclude_symbol.upper()
+    excluded_set = {ex_upper}
+    for group in DUAL_CLASS_SIBLINGS:
+        if ex_upper in group:
+            excluded_set.update(group)
+
+    peer_list = SECTOR_PEERS.get(sector_name, ["AAPL", "MSFT", "JPM", "UNH", "XOM", "PG"])
+    peer_list = [p for p in peer_list if p.upper() not in excluded_set][:5]
+
+    rows = []
+    peer_basis = "Forward P/E"
+
+    if not yf_rate_limited:
+        ex = ThreadPoolExecutor(max_workers=3)
+        futures = {ex.submit(_fetch_single_peer_yahoo, p): p for p in peer_list}
+        try:
+            for fut in as_completed(futures, timeout=8):
+                res = fut.result()
+                if res:
+                    rows.append(res)
+        except Exception:
+            pass
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    if len(rows) >= 3:
+        df_peers = pd.DataFrame(rows)
+        pe_vals = df_peers["Forward P/E"].dropna().values
+        ev_vals = df_peers["EV/EBITDA"].dropna().values
+        pe_stats = tuple(np.percentile(pe_vals, [25, 50, 75])) if len(pe_vals) >= 3 else (None, None, None)
+        ev_stats = tuple(np.percentile(ev_vals, [25, 50, 75])) if len(ev_vals) >= 3 else (None, None, None)
+        return df_peers, pe_stats, ev_stats, peer_basis
+
+    # Cloud Fallback: SEC EDGAR audited TTM financials + Finnhub/Chart/Stooq live prices
+    sec_rows = []
+    for p in peer_list:
+        res_sec = _fetch_single_peer_sec_live(p, fh_key)
+        if res_sec:
+            sec_rows.append(res_sec)
+
+    df_peers = pd.DataFrame(sec_rows)
+    peer_basis = "TTM P/E (SEC + Live Quote)"
+    pe_vals = df_peers["P/E"].dropna().values if not df_peers.empty else np.array([])
+    ev_vals = df_peers["EV/EBITDA"].dropna().values if not df_peers.empty else np.array([])
+
+    pe_stats = tuple(np.percentile(pe_vals, [25, 50, 75])) if len(pe_vals) >= 3 else (None, None, None)
+    ev_stats = tuple(np.percentile(ev_vals, [25, 50, 75])) if len(ev_vals) >= 3 else (None, None, None)
+    return df_peers, pe_stats, ev_stats, peer_basis
 
 def get_live_time_series(us_gaap, metric_name, q_inc, q_cf, max_q=16):
     source_df = q_cf if metric_name == "Operating Cash Flow" else q_inc
@@ -1468,22 +1702,26 @@ def render_acf_pacf_section(ts_data, arima_diag, ptheme):
         st.caption(f"95% Confidence Band: +/-{conf_bound:.2f} (n = {n_d}). {diag_note}")
 
 # ---------------------------------------------------------
-# 5. LIVE US TICKER PIPELINE (SEC EDGAR + YFINANCE + STOOQ)
+# 5. LIVE US TICKER PIPELINE (SEC EDGAR + FINNHUB + YFINANCE)
 # ---------------------------------------------------------
+fh_api_key = get_finnhub_api_key()
 yf_rate_limited = False
 price_source_label = "Yahoo Finance"
 
 with st.status(f"Loading real financial data & forecasting suite for {ticker_symbol}...", expanded=True) as status:
-    st.write("1/5 Pulling multi-year audited 10-Q/10-K filings from SEC EDGAR...")
-    sec_entity_name, us_gaap, dei_facts = load_sec_company_facts(ticker_symbol)
+    st.write("1/5 Pulling multi-year audited 10-Q/10-K filings & SIC classification from SEC EDGAR...")
+    sec_entity_name, sec_sector, us_gaap, dei_facts = load_sec_company_facts(ticker_symbol)
 
-    st.write("2/5 Fetching live market quote, statements, insider Form 4 & 13F holders...")
+    st.write("2/5 Fetching live market quote, statements & institutional/insider activity...")
     info, q_inc, q_cf, q_bs, ins_tx, inst_holders, fast_price = load_company_data(ticker_symbol)
-    if not info:
+    yf_info_ok = bool(info and (info.get("sector") or info.get("currentPrice") or info.get("regularMarketPrice")))
+    if not yf_info_ok:
         yf_rate_limited = True
-        load_company_data.clear()  # Never cache an empty rate-limited Yahoo response
+        load_company_data.clear()  # Never cache throttled Yahoo stub responses
 
-    # Resilient 5-source real market price chain
+    fh_profile = fetch_finnhub_profile(ticker_symbol, fh_api_key) if yf_rate_limited else {}
+
+    # Resilient live market price chain
     current_price = info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose")
     chart_long_name = None
     if current_price is not None and float(current_price) > 0:
@@ -1493,7 +1731,7 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
         current_price = float(fast_price)
         price_source_label = "Yahoo Finance (Chart/Fast)"
     else:
-        fb_price, fb_src, chart_long_name = fetch_live_quote_fallback(ticker_symbol)
+        fb_price, fb_src, chart_long_name = fetch_live_quote_fallback(ticker_symbol, fh_api_key)
         if fb_price is not None and fb_price > 0:
             current_price = float(fb_price)
             price_source_label = fb_src
@@ -1507,11 +1745,11 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
         render_page_footer(night_mode)
         st.stop()
 
-    company_name = info.get("longName") or chart_long_name or sec_entity_name or ticker_symbol
-    company_sector = info.get("sector") or "US Equities"
-    market_cap = info.get("marketCap")
+    company_name = info.get("longName") or fh_profile.get("name") or chart_long_name or sec_entity_name or ticker_symbol
+    company_sector = info.get("sector") or sec_sector or "Technology"
+    market_cap = info.get("marketCap") or (float(fh_profile["marketCapitalization"]) * 1e6 if fh_profile.get("marketCapitalization") else None)
 
-    # Diluted/common shares with SEC EDGAR fallback
+    # Diluted/common shares with Finnhub & SEC EDGAR fallback
     implied_sh = info.get("impliedSharesOutstanding")
     if implied_sh and float(implied_sh) > 0:
         shares_out = float(implied_sh)
@@ -1519,23 +1757,24 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
         shares_out = float(market_cap) / current_price
     elif info.get("sharesOutstanding") and float(info.get("sharesOutstanding")) > 0:
         shares_out = float(info.get("sharesOutstanding"))
+    elif fh_profile.get("shareOutstanding") and float(fh_profile.get("shareOutstanding")) > 0:
+        shares_out = float(fh_profile["shareOutstanding"]) * 1e6
     else:
         s_sh = extract_sec_instant_series(dei_facts, ["EntityCommonStockSharesOutstanding"], unit="shares")
         if s_sh.empty:
             s_sh = extract_sec_instant_series(us_gaap, ["CommonStockSharesOutstanding"], unit="shares")
         shares_out = float(s_sh.iloc[-1]) if (not s_sh.empty and float(s_sh.iloc[-1]) > 0) else None
 
-    if enable_peers and not yf_rate_limited:
-        st.write(f"3/5 Fetching live {company_sector} peer multiples (8-second cap)...")
-        df_peers, (peer_pe_p25, peer_pe_p50, peer_pe_p75), (peer_ev_p25, peer_ev_p50, peer_ev_p75) = load_live_sector_peer_multiples(
-            company_sector, ticker_symbol
+    if enable_peers:
+        st.write(f"3/5 Fetching live {company_sector} peer multiples...")
+        df_peers, (peer_pe_p25, peer_pe_p50, peer_pe_p75), (peer_ev_p25, peer_ev_p50, peer_ev_p75), peer_basis = load_live_sector_peer_multiples(
+            company_sector, ticker_symbol, yf_rate_limited=yf_rate_limited, fh_key=fh_api_key
         )
     else:
-        if enable_peers and yf_rate_limited:
-            st.write("3/5 Skipping Yahoo peer multiples burst while cloud IP is rate-limited...")
         df_peers = pd.DataFrame()
         peer_pe_p25 = peer_pe_p50 = peer_pe_p75 = None
         peer_ev_p25 = peer_ev_p50 = peer_ev_p75 = None
+        peer_basis = "Forward P/E"
 
     st.write(f"4/5 Running leak-free forecasting models (incl. OLS Regression & Auto-ARIMA BIC) ranked by {selection_metric}...")
     ts_data, data_source_label = get_live_time_series(us_gaap, target_metric, q_inc, q_cf, max_q=max_hist_quarters)
@@ -1679,16 +1918,17 @@ with st.status(f"Loading real financial data & forecasting suite for {ticker_sym
             "Methodology": f"OCF Growth Proxy ({dcf_yr1_bear*100:+.1f}% / {dcf_yr1_used*100:+.1f}% / {dcf_yr1_bull*100:+.1f}%) & WACC ({bear_wacc*100:.1f}% / {wacc_input*100:.1f}% / {bull_wacc*100:.1f}%)"
         })
 
-    # Model 2: Forward P/E vs Live Sector Peers
+    # Model 2: P/E vs Live Sector Peers
     fpe_bear = fpe_base = fpe_bull = None
+    pe_short_lbl = "Forward P/E" if peer_basis == "Forward P/E" else "P/E"
     if trailing_eps is not None and trailing_eps > 0 and peer_pe_p50 is not None:
         fpe_bear = max(float(trailing_eps) * (1.0 + np.clip(ni_bear_g, -0.40, 0.60)) * peer_pe_p25, 0.0)
         fpe_base = max(float(trailing_eps) * (1.0 + np.clip(ni_base_g, -0.40, 0.60)) * peer_pe_p50, 0.0)
         fpe_bull = max(float(trailing_eps) * (1.0 + np.clip(ni_bull_g, -0.40, 0.60)) * peer_pe_p75, 0.0)
         val_rows.append({
-            "Valuation Model": f"2. Forward P/E vs {company_sector} Peers",
+            "Valuation Model": f"2. {pe_short_lbl} vs {company_sector} Peers",
             "Bear": fpe_bear, "Base": fpe_base, "Bull": fpe_bull,
-            "Methodology": f"Forecasted EPS x Live Peer Forward P/E (P25 {peer_pe_p25:.1f}x / Med {peer_pe_p50:.1f}x / P75 {peer_pe_p75:.1f}x)"
+            "Methodology": f"Forecasted EPS x Live Peer {peer_basis} (P25 {peer_pe_p25:.1f}x / Med {peer_pe_p50:.1f}x / P75 {peer_pe_p75:.1f}x)"
         })
 
     # Model 3: EV/EBITDA vs Live Sector Peers
@@ -1778,13 +2018,6 @@ st.caption(
     f"**Shares Used:** {shares_str} | "
     f"**Champion Metric:** {active_sort}"
 )
-
-if yf_rate_limited:
-    st.info(
-        f"Yahoo Finance temporarily rate-limited this cloud server IP. Live price ({S}{current_price:.2f}) was retrieved from "
-        f"{price_source_label}, and all quarterly statements, DCF, EPV, and DuPont ROE metrics are running directly on official audited SEC EDGAR filings. "
-        "Yahoo-only fields (Peer Multiples, Wall St. target, Form 4/13F, and Short Interest) will resume automatically when Yahoo clears the IP cooldown."
-    )
 
 hero1, hero2, hero3, hero4 = st.columns(4)
 with hero1:
@@ -1943,7 +2176,7 @@ with tab1:
 
 with tab2:
     if is_financial:
-        st.info("Financial Services Sector detected: Free Cash Flow DCF, EV/EBITDA, and EBIT EPV are excluded per valuation standards; Composite Fair Value uses Forward P/E vs Financial Peers.")
+        st.info("Financial Services Sector detected: Free Cash Flow DCF, EV/EBITDA, and EBIT EPV are excluded per valuation standards; Composite Fair Value uses P/E vs Financial Peers.")
 
     st.subheader("1. Independent Bear / Base / Bull Valuation Matrix (Exact Components of Hero Banner)")
     if not val_df.empty:
@@ -1964,7 +2197,7 @@ with tab2:
     bridge_rows = []
     for f_obj, target_card in [
         (cf_bundle, "10-Yr DCF & Monte Carlo"),
-        (ni_bundle, "Forward P/E vs Sector Peers"),
+        (ni_bundle, f"{pe_short_lbl} vs Sector Peers"),
         (eb_bundle, "EV/EBITDA vs Sector Peers"),
         (rev_bundle, "Top-Line Revenue Benchmark")
     ]:
@@ -2037,10 +2270,10 @@ with tab2:
             m_c1, m_c2, m_c3 = st.columns(3)
             with m_c1:
                 if fpe_base is not None:
-                    render_static_metric("Forward P/E (Base)", f"{S}{fpe_base:.2f}", f"Bear {S}{fpe_bear:.0f} / Bull {S}{fpe_bull:.0f}")
-                    st.caption(f"**Peer Median P/E:** `{peer_pe_p50:.1f}x`")
+                    render_static_metric(f"{pe_short_lbl} (Base)", f"{S}{fpe_base:.2f}", f"Bear {S}{fpe_bear:.0f} / Bull {S}{fpe_bull:.0f}")
+                    st.caption(f"**Peer Median {pe_short_lbl}:** `{peer_pe_p50:.1f}x`")
                 else:
-                    render_static_metric("Forward P/E (Base)", "N/A", "Missing EPS/Peers")
+                    render_static_metric(f"{pe_short_lbl} (Base)", "N/A", "Missing EPS/Peers")
             with m_c2:
                 if ev_base is not None:
                     render_static_metric("EV/EBITDA (Base)", f"{S}{ev_base:.2f}", f"Bear {S}{ev_bear:.0f} / Bull {S}{ev_bull:.0f}")
@@ -2052,17 +2285,18 @@ with tab2:
                     st.metric("Wall St. Reference", f"{S}{analyst_target:.2f}", f"{((analyst_target/current_price)-1)*100:+.1f}% vs Current")
                     st.caption(f"**Low:** `{S}{info.get('targetLowPrice', 0):.2f}` | **High:** `{S}{info.get('targetHighPrice', 0):.2f}`")
                 else:
-                    render_static_metric("Wall St. Reference", "N/A", "No Street Coverage")
+                    render_static_metric("Wall St. Reference", "N/A", "Yahoo Coverage Unavailable")
             if not df_peers.empty:
-                st.caption(f"Live {company_sector} peers: {', '.join(df_peers['Peer Ticker'].tolist())}")
+                st.caption(f"Live {company_sector} peers ({peer_basis}): {', '.join(df_peers['Peer Ticker'].tolist())}")
 
 with tab3:
     sm_col1, sm_col2 = st.columns(2)
     with sm_col1:
         with st.container(border=True):
             st.subheader("Insider Sentiment (Form 4 Tracker)")
-            if ins_tx is not None and not ins_tx.empty:
-                df_ins = ins_tx.copy()
+            df_ins_active = ins_tx if (ins_tx is not None and not ins_tx.empty) else fetch_finnhub_insiders(ticker_symbol, fh_api_key)
+            if df_ins_active is not None and not df_ins_active.empty:
+                df_ins = df_ins_active.copy()
                 combined_tx = pd.Series("", index=df_ins.index)
                 for col_name in ["Transaction", "Text"]:
                     if col_name in df_ins.columns:
@@ -2079,7 +2313,7 @@ with tab3:
                 cols_to_show = [c for c in ["Insider", "Position", "Start Date", "Shares", "Value", "Transaction", "Text"] if c in df_ins.columns]
                 st.dataframe(df_ins[cols_to_show].head(8), use_container_width=True, hide_index=True)
             else:
-                st.info("No recent Form 4 insider transactions available from Yahoo Finance for this ticker.")
+                st.info("No recent Form 4 insider transactions available right now.")
 
     with sm_col2:
         with st.container(border=True):
@@ -2197,7 +2431,7 @@ with tab4:
                 )
                 render_static_metric("Short % of Float", f"{short_pct:.1f}%", short_status)
             else:
-                render_static_metric("Short % of Float", "N/A", "Not Reported")
+                render_static_metric("Short % of Float", "N/A", "Yahoo Feed Unavailable")
             dtc_val_txt = f"`{dtc_raw:.1f} Days`" if dtc_raw is not None else "`N/A`"
             st.markdown(f"- **Days to Cover (Short Ratio):** {dtc_val_txt}")
             st.caption("Short float >10% paired with >5 days to cover signals elevated crowding or squeeze risk.")
